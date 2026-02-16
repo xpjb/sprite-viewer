@@ -1,0 +1,36 @@
+Windows Registry Editor Version 5.00
+
+; Sprite Viewer context menu entries (per-user).
+;
+; Assumes you installed via:
+;   cargo install --path .
+; which placed the executable at:
+;   C:\Users\pat\.cargo\bin\sprite_viewer.exe
+;
+; NOTE: Explorer does NOT expand %USERPROFILE% in these command strings (REG_SZ),
+; so we use an absolute path. If your exe lives elsewhere, update the paths below.
+
+; Right-click a folder: "Open Sprite Viewer Here"
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\SpriteViewer]
+"MUIVerb"="Open Sprite Viewer Here"
+"Icon"="C:\\Users\\pat\\.cargo\\bin\\sprite_viewer.exe"
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\SpriteViewer\command]
+@="\"C:\\Users\\pat\\.cargo\\bin\\sprite_viewer.exe\" \"%1\""
+
+; Right-click empty space inside a folder: "Open Sprite Viewer Here"
+[HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\SpriteViewer]
+"MUIVerb"="Open Sprite Viewer Here"
+"Icon"="C:\\Users\\pat\\.cargo\\bin\\sprite_viewer.exe"
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\SpriteViewer\command]
+@="\"C:\\Users\\pat\\.cargo\\bin\\sprite_viewer.exe\" \"%V\""
+
+; Right-click image files: "Open with Sprite Viewer"
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\image\shell\OpenWithSpriteViewer]
+"MUIVerb"="Open with Sprite Viewer"
+"Icon"="C:\\Users\\pat\\.cargo\\bin\\sprite_viewer.exe"
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\image\shell\OpenWithSpriteViewer\command]
+@="\"C:\\Users\\pat\\.cargo\\bin\\sprite_viewer.exe\" \"%1\""
+
