@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Pencil,
+    Picker,
+}
+
 fn main() -> eframe::Result<()> {
     let arg_path = std::env::args_os().nth(1).map(PathBuf::from);
     let (folder, select_file) = match arg_path {
@@ -31,6 +37,9 @@ struct LoadedImage {
     texture: egui::TextureHandle,
     size_px: [usize; 2],
     rgba: Vec<u8>,
+    saved_rgba: Vec<u8>,
+    undo_stack: Vec<Vec<u8>>,
+    redo_stack: Vec<Vec<u8>>,
     dirty: bool,
 }
 
@@ -45,6 +54,11 @@ struct SpriteViewerApp {
 
     loaded: Option<LoadedImage>,
     load_error: Option<String>,
+
+    active_tool: Tool,
+    current_color: Color32, // unmultiplied RGBA in practice (we read/write raw channels)
+    pencil_drawing: bool,
+    pencil_last_px: Option<(i32, i32)>,
 }
 
 impl SpriteViewerApp {
@@ -62,6 +76,10 @@ impl SpriteViewerApp {
             num_sprites_y: 1,
             loaded: None,
             load_error: None,
+            active_tool: Tool::Pencil,
+            current_color: Color32::from_rgba_unmultiplied(255, 255, 255, 255),
+            pencil_drawing: false,
+            pencil_last_px: None,
         };
 
         if app.folder.is_some() {
@@ -169,6 +187,9 @@ impl SpriteViewerApp {
                     path,
                     texture,
                     size_px,
+                    saved_rgba: rgba.clone(),
+                    undo_stack: Vec::new(),
+                    redo_stack: Vec::new(),
                     rgba,
                     dirty: false,
                 });
@@ -179,6 +200,24 @@ impl SpriteViewerApp {
         }
     }
 
+    fn push_undo(loaded: &mut LoadedImage) {
+        const MAX_UNDO: usize = 200;
+        loaded.undo_stack.push(loaded.rgba.clone());
+        loaded.redo_stack.clear();
+        if loaded.undo_stack.len() > MAX_UNDO {
+            let overflow = loaded.undo_stack.len() - MAX_UNDO;
+            loaded.undo_stack.drain(0..overflow);
+        }
+    }
+
+    fn upload_loaded_texture(ctx: &egui::Context, loaded: &mut LoadedImage) {
+        let w = loaded.size_px[0];
+        let h = loaded.size_px[1];
+        let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &loaded.rgba);
+        loaded.texture.set(color, egui::TextureOptions::NEAREST);
+        ctx.request_repaint();
+    }
+
     fn shift_loaded_pixels(&mut self, ctx: &egui::Context, dx: i32, dy: i32) {
         let Some(loaded) = &mut self.loaded else {
             return;
@@ -187,6 +226,8 @@ impl SpriteViewerApp {
             return;
         }
 
+        Self::push_undo(loaded);
+
         let w = loaded.size_px[0];
         let h = loaded.size_px[1];
         if w == 0 || h == 0 {
@@ -194,14 +235,36 @@ impl SpriteViewerApp {
         }
 
         shift_rgba_in_place(&mut loaded.rgba, w, h, dx, dy);
-        loaded.dirty = true;
+        loaded.dirty = loaded.rgba != loaded.saved_rgba;
 
         // Re-upload to GPU.
-        let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &loaded.rgba);
-        loaded.texture.set(color, egui::TextureOptions::NEAREST);
+        Self::upload_loaded_texture(ctx, loaded);
+    }
 
-        // Also request repaint so the user sees the change immediately.
-        ctx.request_repaint();
+    fn undo_loaded(&mut self, ctx: &egui::Context) {
+        let Some(loaded) = &mut self.loaded else {
+            return;
+        };
+        let Some(prev) = loaded.undo_stack.pop() else {
+            return;
+        };
+        loaded.redo_stack.push(std::mem::take(&mut loaded.rgba));
+        loaded.rgba = prev;
+        loaded.dirty = loaded.rgba != loaded.saved_rgba;
+        Self::upload_loaded_texture(ctx, loaded);
+    }
+
+    fn redo_loaded(&mut self, ctx: &egui::Context) {
+        let Some(loaded) = &mut self.loaded else {
+            return;
+        };
+        let Some(next) = loaded.redo_stack.pop() else {
+            return;
+        };
+        loaded.undo_stack.push(std::mem::take(&mut loaded.rgba));
+        loaded.rgba = next;
+        loaded.dirty = loaded.rgba != loaded.saved_rgba;
+        Self::upload_loaded_texture(ctx, loaded);
     }
 
     fn save_loaded_overwrite(&mut self) {
@@ -224,6 +287,7 @@ impl SpriteViewerApp {
             return;
         }
 
+        loaded.saved_rgba = loaded.rgba.clone();
         loaded.dirty = false;
     }
 }
@@ -262,6 +326,16 @@ impl eframe::App for SpriteViewerApp {
                 self.next_file(ctx);
             }
 
+            // Tools:
+            // - N: pencil
+            // - O: picker
+            if ctx.input(|i| i.key_pressed(egui::Key::N)) {
+                self.active_tool = Tool::Pencil;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::O)) {
+                self.active_tool = Tool::Picker;
+            }
+
             // Grid hotkeys:
             // - J/L: sprites X (-/+)
             // - K/I: sprites Y (-/+)
@@ -295,6 +369,16 @@ impl eframe::App for SpriteViewerApp {
             // Save: Ctrl+S overwrites the PNG on disk.
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
                 self.save_loaded_overwrite();
+            }
+
+            // Undo: Ctrl+Z reverts last change (shift, pencil, etc).
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+                self.undo_loaded(ctx);
+            }
+
+            // Redo: Ctrl+Y reapplies an undone change.
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
+                self.redo_loaded(ctx);
             }
         }
 
@@ -356,23 +440,48 @@ impl eframe::App for SpriteViewerApp {
                     ui.label("No PNG files found.");
                 }
 
+                if let Some(loaded) = self.loaded.as_ref() {
+                    ui.label(format!(
+                        "Resolution: {}×{} px",
+                        loaded.size_px[0], loaded.size_px[1]
+                    ));
+                }
+
                 if let Some(err) = &self.load_error {
                     ui.separator();
                     ui.colored_label(Color32::LIGHT_RED, err);
                 }
 
                 ui.separator();
-                ui.small("Hotkeys: PgUp/PgDn prev/next, J/L sprites X, K/I sprites Y, arrows shift pixels, Ctrl+S save.");
+                ui.label("Tools");
+                ui.horizontal(|ui| {
+                    let pencil = ui.selectable_label(self.active_tool == Tool::Pencil, "Pencil (N)");
+                    if pencil.clicked() {
+                        self.active_tool = Tool::Pencil;
+                    }
+                    let picker = ui.selectable_label(self.active_tool == Tool::Picker, "Picker (O)");
+                    if picker.clicked() {
+                        self.active_tool = Tool::Picker;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    ui.color_edit_button_srgba(&mut self.current_color);
+                });
+
+                ui.separator();
+                ui.small("Hotkeys: PgUp/PgDn prev/next, N pencil, O picker, J/L sprites X, K/I sprites Y, arrows shift pixels, Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save.");
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size_before_wrap();
-            let (viewport_rect, _resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
+            let (viewport_rect, viewport_resp) =
+                ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 
             ui.painter()
                 .rect_filled(viewport_rect, 0.0, ui.visuals().extreme_bg_color);
 
-            let Some(loaded) = &self.loaded else {
+            let Some(loaded) = self.loaded.as_mut() else {
                 let text = if self.folder.is_some() {
                     "No image loaded."
                 } else {
@@ -402,6 +511,90 @@ impl eframe::App for SpriteViewerApp {
             ui.painter()
                 .image(loaded.texture.id(), draw_rect, uv, Color32::WHITE);
 
+            // Hover highlight should work even without dragging/clicking.
+            let mut hovered_pencil_px: Option<(i32, i32)> = None;
+            if self.active_tool == Tool::Pencil {
+                let hover_pos = ui.input(|i| i.pointer.hover_pos());
+                if let Some(pos) = hover_pos {
+                    hovered_pencil_px = pos_to_pixel(pos, draw_rect, loaded.size_px);
+                }
+            }
+
+            // Editing interaction on top of the image.
+            if viewport_resp.hovered() || viewport_resp.is_pointer_button_down_on() {
+                let pointer_pos = viewport_resp.interact_pointer_pos();
+                if let Some(pos) = pointer_pos {
+                    if let Some((px, py)) = pos_to_pixel(pos, draw_rect, loaded.size_px) {
+                        match self.active_tool {
+                            Tool::Picker => {
+                                let down = ui.input(|i| i.pointer.primary_down());
+                                if down && draw_rect.contains(pos) {
+                                    let w = loaded.size_px[0];
+                                    let h = loaded.size_px[1];
+                                    if w > 0 && h > 0 {
+                                        let picked = get_rgba_pixel(&loaded.rgba, w, h, px, py);
+                                        self.current_color = Color32::from_rgba_unmultiplied(
+                                            picked[0], picked[1], picked[2], picked[3],
+                                        );
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                            Tool::Pencil => {
+                                let primary_down = ui.input(|i| i.pointer.primary_down());
+                                let down_on = viewport_resp.is_pointer_button_down_on();
+
+                                if down_on && !self.pencil_drawing {
+                                    Self::push_undo(loaded);
+                                    self.pencil_drawing = true;
+                                    self.pencil_last_px = None;
+                                }
+
+                                if self.pencil_drawing && primary_down && draw_rect.contains(pos) {
+                                    let w = loaded.size_px[0];
+                                    let h = loaded.size_px[1];
+                                    if w > 0 && h > 0 {
+                                        let mut changed = false;
+                                        if let Some((lx, ly)) = self.pencil_last_px {
+                                            changed |= draw_line_rgba(
+                                                &mut loaded.rgba,
+                                                w,
+                                                h,
+                                                lx,
+                                                ly,
+                                                px,
+                                                py,
+                                                self.current_color.to_array(),
+                                            );
+                                        } else {
+                                            changed |= set_rgba_pixel(
+                                                &mut loaded.rgba,
+                                                w,
+                                                h,
+                                                px,
+                                                py,
+                                                self.current_color.to_array(),
+                                            );
+                                        }
+
+                                        if changed {
+                                            loaded.dirty = loaded.rgba != loaded.saved_rgba;
+                                            Self::upload_loaded_texture(ctx, loaded);
+                                        }
+                                        self.pencil_last_px = Some((px, py));
+                                    }
+                                }
+
+                                if self.pencil_drawing && !primary_down {
+                                    self.pencil_drawing = false;
+                                    self.pencil_last_px = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Draw sprite grid lines.
             draw_grid(
                 ui.painter(),
@@ -411,6 +604,27 @@ impl eframe::App for SpriteViewerApp {
                 self.num_sprites_y,
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 80)),
             );
+
+            // Pencil hover highlight (pixel outline).
+            if self.active_tool == Tool::Pencil {
+                if let Some((px, py)) = hovered_pencil_px {
+                    if let Some(pixel_rect) = pixel_rect_in_screen(draw_rect, loaded.size_px, px, py)
+                    {
+                        ui.painter().rect_stroke(
+                            pixel_rect,
+                            0.0,
+                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().rect_stroke(
+                            pixel_rect,
+                            0.0,
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
 
             // Subtle outline around the image.
             ui.painter()
@@ -442,6 +656,131 @@ impl eframe::App for SpriteViewerApp {
         // Keep repainting while keys are used / to feel responsive.
         ctx.request_repaint();
     }
+}
+
+fn pos_to_pixel(pos: Pos2, draw_rect: Rect, image_size_px: [usize; 2]) -> Option<(i32, i32)> {
+    if !draw_rect.contains(pos) {
+        return None;
+    }
+    let w = image_size_px[0] as f32;
+    let h = image_size_px[1] as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+
+    let nx = ((pos.x - draw_rect.left()) / draw_rect.width()) * w;
+    let ny = ((pos.y - draw_rect.top()) / draw_rect.height()) * h;
+    let x = nx.floor() as i32;
+    let y = ny.floor() as i32;
+
+    let max_x = image_size_px[0].saturating_sub(1) as i32;
+    let max_y = image_size_px[1].saturating_sub(1) as i32;
+    Some((x.clamp(0, max_x), y.clamp(0, max_y)))
+}
+
+fn pixel_rect_in_screen(
+    draw_rect: Rect,
+    image_size_px: [usize; 2],
+    x: i32,
+    y: i32,
+) -> Option<Rect> {
+    let w = image_size_px[0];
+    let h = image_size_px[1];
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return None;
+    }
+
+    let px_w = draw_rect.width() / w as f32;
+    let px_h = draw_rect.height() / h as f32;
+    if px_w <= 0.0 || px_h <= 0.0 {
+        return None;
+    }
+
+    let min = Pos2::new(
+        draw_rect.left() + x as f32 * px_w,
+        draw_rect.top() + y as f32 * px_h,
+    );
+    let max = Pos2::new(min.x + px_w, min.y + px_h);
+    Some(Rect::from_min_max(min, max))
+}
+
+fn rgba_index(w: usize, h: usize, x: i32, y: i32) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return None;
+    }
+    Some(((y as usize * w + x as usize) * 4) as usize)
+}
+
+fn get_rgba_pixel(rgba: &[u8], w: usize, h: usize, x: i32, y: i32) -> [u8; 4] {
+    let Some(i) = rgba_index(w, h, x, y) else {
+        return [0, 0, 0, 0];
+    };
+    if i + 3 >= rgba.len() {
+        return [0, 0, 0, 0];
+    }
+    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+}
+
+fn set_rgba_pixel(rgba: &mut [u8], w: usize, h: usize, x: i32, y: i32, c: [u8; 4]) -> bool {
+    let Some(i) = rgba_index(w, h, x, y) else {
+        return false;
+    };
+    if i + 3 >= rgba.len() {
+        return false;
+    }
+    let prev = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+    if prev == c {
+        return false;
+    }
+    rgba[i] = c[0];
+    rgba[i + 1] = c[1];
+    rgba[i + 2] = c[2];
+    rgba[i + 3] = c[3];
+    true
+}
+
+fn draw_line_rgba(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    c: [u8; 4],
+) -> bool {
+    // Bresenham line.
+    let mut changed = false;
+    let mut x = x0;
+    let mut y = y0;
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+
+    loop {
+        changed |= set_rgba_pixel(rgba, w, h, x, y, c);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+    changed
 }
 
 fn is_supported_image(path: &Path) -> bool {
